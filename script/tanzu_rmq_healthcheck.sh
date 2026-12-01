@@ -1139,15 +1139,18 @@ progress 'Checking connections & channels...'
 if ((API_OK)) && api /api/connections "$TMP/connections.json"; then
   con=$(jq 'length' "$TMP/connections.json")
   blocked=$(jq '[.[]|select(.state=="blocked" or .state=="blocking")]|length' "$TMP/connections.json")
-  if ((blocked > 0)); then s=CRITICAL; else s=PASS; fi
+  flow=$(jq '[.[]|select(.state=="flow")]|length' "$TMP/connections.json")
+  if ((blocked > 0)); then s=CRITICAL
+  elif ((flow > 0)); then s=WARNING
+  else s=PASS; fi
   add 'Connections & Channels' 'CON-01' 'Active connections' REVIEW \
     "$con total" 'Compare with workload baseline and limits' \
     'Investigate sustained churn or imbalance if historical metrics are available.' \
     "Source: GET /api/connections | total=$con connections"
-  add 'Connections & Channels' 'CON-02' 'Blocked/blocking connections' "$s" \
-    "$blocked connection(s) blocked or blocking" '0 blocked connections' \
-    'Broker is under resource pressure — investigate memory or disk alarms.' \
-    "Source: GET /api/connections | blocked/blocking=$blocked of $con — blocked means publisher is being throttled by the broker"
+  add 'Connections & Channels' 'CON-02' 'Blocked/flow/blocking connections' "$s" \
+    "blocked/blocking=$blocked flow=$flow of $con" '0 blocked or flow-controlled connections' \
+    'blocked/blocking: broker under resource pressure — check memory or disk alarms. flow: publisher being soft-throttled — early warning before hard block.' \
+    "Source: GET /api/connections | state field — blocked=$blocked flow=$flow blocking included in blocked count"
 else
   add 'Connections & Channels' 'CON-01' 'Active connections' 'NOT VERIFIED' \
     "Unavailable (${API_RESULTS[/api/connections]:-no response})" \
@@ -1161,6 +1164,24 @@ if ((API_OK)) && api /api/channels "$TMP/channels.json"; then
   add 'Connections & Channels' 'CON-03' 'Active channels' REVIEW \
     "$ch_total channels" 'Compare with connection count; >100 channels/connection is a code smell' \
     'Review channel-per-connection ratio in application code.' '/api/channels'
+
+  # CON-04: Channels per connection
+  if [[ -f "$TMP/connections.json" ]] && ((con > 0)); then
+    _high_ch_con=$(jq '[group_by(.connection_details.name)|.[]|{conn:.[0].connection_details.name,count:length}]|[.[]|select(.count>100)]|length' "$TMP/channels.json")
+    _max_ch_con=$(jq '[group_by(.connection_details.name)|.[]|{count:length}]|max_by(.count).count // 0' "$TMP/channels.json")
+    if ((_high_ch_con > 0)); then
+      _high_ch_detail=$(jq -r '[group_by(.connection_details.name)|.[]|{conn:.[0].connection_details.name,count:length}]|[.[]|select(.count>100)]|map(.conn+" ("+(.count|tostring)+" channels)")|join(", ")' "$TMP/channels.json")
+      add 'Connections & Channels' 'CON-04' 'Channels per connection' WARNING \
+        "$_high_ch_con connection(s) with >100 channels: $_high_ch_detail" \
+        '<=100 channels per connection' \
+        'Exceeding 100 channels per connection is a known RabbitMQ anti-pattern. It adds broker overhead and indicates a channel-per-task design. Refactor to share channels or use a channel pool.' \
+        "Source: GET /api/channels | grouped by connection_details.name — max=$_max_ch_con channels on a single connection"
+    else
+      add 'Connections & Channels' 'CON-04' 'Channels per connection' PASS \
+        "Max $_max_ch_con channels on any single connection" '<=100 channels per connection' 'No action.' \
+        "Source: GET /api/channels | grouped by connection — all connections within the 100-channel guideline"
+    fi
+  fi
 else
   add 'Connections & Channels' 'CON-03' 'Active channels' 'NOT VERIFIED' \
     "Unavailable (${API_RESULTS[/api/channels]:-no response})" \
@@ -1186,6 +1207,31 @@ if ((API_OK)) && api /api/policies "$TMP/policies.json"; then
     'Approved TTL, DLX, overflow policies; zero ha-mode policies' \
     'Review policy content with customer — verify TTL, DLX and overflow are set appropriately.' \
     '/api/policies count; raw definitions excluded'
+
+  # CFG-04: Queues without overflow/max-length protection (uses queues.jsonl + policies.json)
+  if [[ -s "$TMP/queues.jsonl" ]]; then
+    _overflow_queues=$(jq -s '
+      [.[]|select(
+        ((.effective_policy_definition["max-length"] // null) == null) and
+        ((.effective_policy_definition["max-length-bytes"] // null) == null) and
+        ((.effective_policy_definition["overflow"] // null) == null) and
+        (.arguments["x-max-length"] // null == null) and
+        (.arguments["x-overflow"] // null == null)
+      )|select(.type != "stream")]|length' "$TMP/queues.jsonl")
+    _total_nonstream=$(jq -s '[.[]|select(.type!="stream")]|length' "$TMP/queues.jsonl")
+    if ((_overflow_queues > 0 && _total_nonstream > 0)); then
+      add 'RabbitMQ Configuration' 'CFG-04' 'Queues without overflow protection' WARNING \
+        "$_overflow_queues/$_total_nonstream non-stream queue(s) have no max-length or overflow policy" \
+        'All queues have overflow protection (max-length or overflow policy)' \
+        'Queues without a max-length or overflow policy can grow unbounded and exhaust broker memory or disk. Apply an overflow policy (drop-head or reject-publish) or set x-max-length per queue.' \
+        "Source: GET /api/queues | effective_policy_definition and arguments checked — $_overflow_queues of $_total_nonstream classic/quorum queues have no overflow protection"
+    else
+      add 'RabbitMQ Configuration' 'CFG-04' 'Queues without overflow protection' PASS \
+        "All $_total_nonstream non-stream queue(s) have max-length or overflow protection" \
+        'All queues have overflow protection' 'No action.' \
+        "Source: GET /api/queues | effective_policy_definition — all classic/quorum queues have max-length or overflow policy"
+    fi
+  fi
 else
   add 'RabbitMQ Configuration' 'CFG-01' 'Queue policy inventory' 'NOT VERIFIED' \
     "Unavailable (${API_RESULTS[/api/policies]:-no response})" \
@@ -1407,10 +1453,41 @@ if [[ -n $BOSH_DEP && $HAVE_BOSH == 1 ]]; then
       'BOSH command failed' 'Healthy BOSH deployment' \
       'Check BOSH authentication, deployment name and permissions.' 'bosh vms'
   fi
+  # DISK-02: persistent disk utilization via bosh vms --vitals
+  if bosh -d "$BOSH_DEP" vms --vitals --json > "$TMP/bosh-vitals.json" 2>> "$ERRORS"; then
+    _disk02_found=0
+    while IFS=$'\t' read -r _d2_inst _d2_pct; do
+      _d2_pct=${_d2_pct//%/}
+      [[ -n $_d2_inst && $_d2_pct =~ ^[0-9]+$ ]] || continue
+      _disk02_found=1
+      if   ((_d2_pct >= 85)); then s=CRITICAL
+      elif ((_d2_pct >= 70)); then s=WARNING
+      else s=PASS; fi
+      add 'Disk & Persistence' 'DISK-02' "Persistent disk utilization: $_d2_inst" "$s" \
+        "${_d2_pct}% used" 'Warning >=70%; critical >=85%' \
+        'Persistent disk approaching capacity — review queue retention policies and disk allocation.' \
+        "bosh vms --vitals | persistent_disk_percent=${_d2_pct}% for $_d2_inst"
+    done < <(jq -r '.Tables[0].Rows[] | [.instance, (.persistent_disk_usage | gsub("%.*"; ""))] | @tsv' \
+               "$TMP/bosh-vitals.json" 2>/dev/null)
+    if ((_disk02_found == 0)); then
+      add 'Disk & Persistence' 'DISK-02' 'Persistent disk utilization' 'NOT VERIFIED' \
+        'No persistent_disk_percent rows in bosh vms --vitals output' 'Disk utilization below threshold' \
+        'Verify bosh vms --vitals returns persistent disk data for this deployment.' \
+        'bosh vms --vitals --json: no parseable rows'
+    fi
+  else
+    add 'Disk & Persistence' 'DISK-02' 'Persistent disk utilization' 'NOT VERIFIED' \
+      'bosh vms --vitals command failed' 'Disk utilization below threshold' \
+      'Check BOSH authentication and permissions for vitals data.' \
+      'bosh vms --vitals --json'
+  fi
 else
   add 'BOSH Infrastructure' 'BOSH-01' 'BOSH VM inventory' 'NOT VERIFIED' \
     'No authenticated BOSH collector configured' 'Healthy BOSH deployment' \
     'Provide --bosh-deployment and authenticated BOSH CLI for infrastructure checks.' 'Preflight'
+  add 'Disk & Persistence' 'DISK-02' 'Persistent disk utilization' 'NOT VERIFIED' \
+    'No authenticated BOSH collector configured' 'Disk utilization below threshold' \
+    'Provide --bosh-deployment and authenticated BOSH CLI for BOSH vitals checks.' 'Preflight'
 fi
 
 # ── Application Health ────────────────────────────────────────────────────────
@@ -1423,7 +1500,7 @@ if [[ -s "$TMP/queues.jsonl" ]]; then
   _dlq_total=$(jq -s '[.[]|select(.name|test("(?i)(dlq|deadletter|dead.letter|\\.dead|\\.failed|\\.error|_dead|_failed|_error|-dl$|_dl$|dead$|failed$|error$)"))]|length' "$TMP/queues.jsonl")
   _dlq_msgs=$(jq -s '[.[]|select(.name|test("(?i)(dlq|deadletter|dead.letter|\\.dead|\\.failed|\\.error|_dead|_failed|_error|-dl$|_dl$|dead$|failed$|error$)"))|select((.messages_ready//0)>0)]|length' "$TMP/queues.jsonl")
   if ((_dlq_msgs > 0)); then
-    if ((_dlq_msgs >= 3)); then s=CRITICAL; else s=WARNING; fi
+    if ((_dlq_msgs >= 2)); then s=CRITICAL; else s=WARNING; fi
     _dlq_names=$(jq -sr '[.[]|select(.name|test("(?i)(dlq|deadletter|dead.letter|\\.dead|\\.failed|\\.error|_dead|_failed|_error|-dl$|_dl$|dead$|failed$|error$)"))|select((.messages_ready//0)>0)|.name+"="+(.messages_ready|tostring)]|join(", ")' "$TMP/queues.jsonl")
     add 'Application Health' 'APP-01' 'Dead letter queue depth' "$s" \
       "$_dlq_msgs DLQ(s) accumulating messages: $_dlq_names" \
@@ -1639,10 +1716,6 @@ add 'Tile & Service Instance' 'TILE-02' 'Tile patch and service plan' 'NOT VERIF
   'Ops Manager inventory not collected' 'Supported tile build and service plan' \
   'Review Ops Manager deployment and CF service instance details.' 'Ops Manager integration not enabled'
 
-add 'Disk & Persistence' 'DISK-02' 'Persistent disk I/O latency' 'NOT VERIFIED' \
-  'Historical storage telemetry unavailable' 'Storage I/O within SLO' \
-  'Review BOSH vitals (bosh vms --vitals) or platform storage monitoring.' 'No storage telemetry integration'
-
 add 'Messaging Performance' 'MSG-02' 'Historical throughput and redelivery trend' 'NOT VERIFIED' \
   'No time-series data source' 'Stable processing; no abnormal accumulation' \
   'Review Prometheus or Tanzu Hub monitoring data for trends.' 'Snapshot-only collector'
@@ -1712,7 +1785,7 @@ html_escape() {
   printf '%s' "$s"
 }
 
-HTML_NAME="${SAFE_CLUSTER}_rmq_health_report_${STAMP}.html"
+HTML_NAME="${SAFE_CUSTOMER}_${SAFE_CLUSTER}_rmq_health_report_${STAMP}.html"
 HTML="$DIR/$HTML_NAME"
 {
 # ────────────────────────────────────────────────────────────────────────────

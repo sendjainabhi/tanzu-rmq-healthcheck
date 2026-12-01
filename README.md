@@ -29,7 +29,7 @@ No software is installed on the customer cluster. The script performs HTTP GET r
 | 3 | Cluster & Node Health | Node availability, partition detection, memory/disk alarms |
 | 4 | Memory Management | Per-node memory usage and watermark thresholds |
 | 5 | Erlang Runtime | Process count, scheduler utilization, GC pressure |
-| 6 | Disk & Persistence | Disk free vs watermark thresholds |
+| 6 | Disk & Persistence | Disk free vs watermark thresholds, persistent disk utilization per VM (via BOSH) |
 | 7 | Queue Health | Queue states, backlog depth, unacknowledged messages |
 | 8 | Messaging Performance | Publish/deliver rates, slow consumers, top queues |
 | 9 | High Availability & Quorum | Quorum queue leader balance, deprecated HA policies |
@@ -176,10 +176,10 @@ Each run creates a timestamped directory and ZIP:
 ```
 reports/
 └── Acme-Corp_healthcheck_20261113_013122/
-    ├── rmq-host_rmq_health_report_20261113_013122.html   ← open in browser
-    ├── execution.log                                      ← timestamped audit trail
-    └── errors.log                                         ← failed API calls, curl errors
-Acme-Corp_healthcheck_20261113_013122.zip                 ← share with Broadcom Support
+    ├── Acme-Corp_rmq-prod-01_rmq_health_report_20261113_013122.html   ← open in browser
+    ├── execution.log                                                   ← timestamped audit trail
+    └── errors.log                                                      ← failed API calls, curl errors
+Acme-Corp_healthcheck_20261113_013122.zip                               ← share with Broadcom Support
 ```
 
 Open the HTML file in any browser — no internet connection required.
@@ -227,6 +227,81 @@ If an endpoint returns HTTP 401, the affected checks are marked `NOT VERIFIED` w
 - Nothing is installed on the customer cluster. No SSH. No config changes.
 
 Always open the HTML report and verify its contents before sharing with Broadcom Support.
+
+---
+
+## Health Check Thresholds and Benchmarks
+
+All thresholds are based on RabbitMQ official documentation, the RabbitMQ tuning guide, and community best practices. Values marked as workload-dependent should be reviewed and adjusted to match the customer's production SLOs.
+
+### Queue Health
+
+| Check | Warning | Critical | Basis |
+|-------|---------|----------|-------|
+| Total ready messages | ≥ 10,000 | ≥ 50,000 | Workload-dependent — adjust per SLO. These are conservative starting points; a low-latency system may warrant tighter thresholds. |
+| Backlogged queues without consumers | any | — | Any queue accumulating messages with no consumer is a problem unless intentional (e.g. delayed processing). |
+| Unacknowledged messages | unacked > 2× ready | — | Community heuristic — high unacked relative to ready indicates slow or stalled consumers. |
+| Consumer utilisation | < 50% with backlog > 1,000 | — | RabbitMQ tuning guide — low utilisation under load indicates consumer throughput is insufficient. |
+
+### Memory and Disk
+
+| Check | Warning | Critical | Basis |
+|-------|---------|----------|-------|
+| Memory used vs watermark | ≥ 85% of configured watermark | ≥ 95% | RabbitMQ flow-controls publishers at the watermark. Approaching it means flow control is imminent. Default watermark = 40% of total RAM. |
+| Disk free vs watermark | < 1.5× watermark | ≤ watermark | RabbitMQ blocks all writes when disk free falls below the watermark. 1.5× gives early warning before writes are hard-blocked. |
+| Persistent disk utilization (DISK-02) | ≥ 70% of disk capacity | ≥ 85% | Sourced from `bosh vms --vitals` per VM. Persistent disk stores durable queues and Khepri metadata. Near-full disks can stall message persistence and corrupt the metadata store. Requires BOSH CLI access. |
+
+### Cluster and High Availability
+
+| Check | Warning | Critical | Basis |
+|-------|---------|----------|-------|
+| Node availability | any node missing vs expected | — | RabbitMQ HA depends on a quorum of nodes being available. Missing nodes reduce fault tolerance. |
+| Network partition | — | any partition | RabbitMQ documentation — partitions cause split-brain, duplicate data, and must be resolved immediately. |
+| Quorum leader imbalance | > 60% leaders on one node | — | RabbitMQ recommends distributing leaders across nodes. 60% is a widely accepted community threshold before rebalancing is needed. |
+| Deprecated HA-mode policies | any | — | Marked CRITICAL — HA-mode policies are silently ignored in RabbitMQ 4.x (feature removed). They provide zero protection. |
+| Khepri metadata store disabled | — | disabled | Mnesia was removed in RabbitMQ 4.1+. A cluster without Khepri is in an unsupported state. |
+
+### Erlang Runtime (per node)
+
+| Check | Warning | Critical | Basis |
+|-------|---------|----------|-------|
+| File descriptor usage | ≥ 75% of FD limit | ≥ 90% | RabbitMQ tuning guide — near-limit FDs cause new connection refusals. Each connection + channel uses FDs. |
+| Socket usage | ≥ 75% of socket limit | ≥ 90% | RabbitMQ caps sockets at 90% of the FD limit. Exceeding it silently drops incoming connections. |
+| Erlang process count | ≥ 75% of process limit | ≥ 90% | Default limit ~1M processes. Hitting the limit crashes the node. Each queue, connection, and channel is an Erlang process. |
+
+### Connections and Channels
+
+| Check | Warning | Critical | Basis |
+|-------|---------|----------|-------|
+| Connections in flow control | any `flow` state | — | `flow` is soft throttling before hard `blocked`. Signals the broker is under pressure — investigate memory or publish rate. |
+| Connections blocked/blocking | — | any | Hard block — publisher is fully stopped by resource alarm. Requires immediate investigation. |
+| Channels per connection | > 100 channels on any connection | — | RabbitMQ documentation specifically calls >100 channels/connection an anti-pattern. Use a channel pool or redesign. |
+
+### Security and TLS
+
+| Check | Warning | Critical | Basis |
+|-------|---------|----------|-------|
+| TLS certificate expiry | < 30 days | < 7 days | Standard TLS lifecycle management. 30 days allows time to plan renewal; 7 days is an emergency threshold. |
+| Guest user present | — | present | RabbitMQ security guide — the default guest account uses well-known credentials and must be removed in production. |
+| Administrator user count | > 3 | — | RabbitMQ security best practice — minimise the number of privileged accounts (least-privilege principle). |
+
+### RabbitMQ Configuration
+
+| Check | Warning | Critical | Basis |
+|-------|---------|----------|-------|
+| Queues without overflow protection | any queue without max-length or overflow policy | — | Queues can grow unbounded and exhaust broker memory or disk. RabbitMQ best practice is every queue has an overflow policy (drop-head or reject-publish) or x-max-length argument. Stream queues are excluded — they use retention settings instead. |
+
+### Application Health
+
+| Check | Warning | Critical | Basis |
+|-------|---------|----------|-------|
+| Dead letter queue depth (APP-01) | 1 DLQ with messages | ≥ 2 DLQs with messages | Even a single DLQ accumulating messages in production indicates application failures. ≥ 2 suggests a systemic problem. |
+| Consumer auto-ack (APP-02) | any auto-ack consumer | — | RabbitMQ documentation explicitly warns against auto-ack — messages are removed before the application confirms processing, risking silent data loss on consumer crash. |
+| Consumer prefetch = 0 (APP-04) | any consumer channel | — | RabbitMQ tuning guide calls unlimited prefetch (prefetch_count=0) one of the most common performance anti-patterns — causes one consumer to hoard all messages and can cause OOM crashes. |
+| High redelivery rate (APP-06) | > 0.5/s AND > 10% of deliver rate | — | A sustained redelivery rate above 10% of delivery rate indicates poison messages or repeated consumer failures. |
+| Exchange with no queue bindings (APP-07) | any user-defined exchange | — | RabbitMQ silently discards messages published to an exchange with no bound queues — there is no error or alert from the broker. |
+
+> **Note on workload-dependent thresholds:** Ready message counts (10K/50K) and redelivery rate (10%) are starting-point defaults. For latency-sensitive workloads, tighten the queue depth thresholds. For batch/analytics workloads with high intentional redelivery, the redelivery threshold may need to be raised. Review these values with the customer's application team before drawing conclusions.
 
 ---
 
