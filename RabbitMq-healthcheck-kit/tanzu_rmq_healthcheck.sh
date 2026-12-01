@@ -216,6 +216,7 @@ CLUSTER=${CLUSTER//[^a-zA-Z0-9_.-]/-}
 
 # ── Directory and log setup ──────────────────────────────────────────────────
 STAMP=$(date -u +%Y%m%d_%H%M%S 2>/dev/null || printf unknown)
+STAMP_EST=$(TZ='America/New_York' date +%Y%m%d_%H%M%S 2>/dev/null || printf unknown)
 SAFE_CUSTOMER=${CUSTOMER//[^a-zA-Z0-9_.-]/_}
 SAFE_CLUSTER=${CLUSTER//[^a-zA-Z0-9_.-]/_}
 RUNID="${SAFE_CUSTOMER}_healthcheck_${STAMP}"
@@ -1929,7 +1930,7 @@ printf '<h1>Tanzu RabbitMQ Health Check</h1>\n'
 printf '<div class="meta">\n'
 printf '<span><strong>Customer:</strong> %s</span>' "$(html_escape "$CUSTOMER")"
 printf '<span><strong>Cluster:</strong> %s</span>' "$(html_escape "$CLUSTER")"
-printf '<span><strong>Generated UTC:</strong> %s</span>' "$(html_escape "$STAMP")"
+printf '<span><strong>Generated EST:</strong> %s</span>' "$(html_escape "$STAMP_EST")"
 printf '<span><strong>Script:</strong> v%s</span>' "$VERSION"
 printf '</div></header>\n'
 
